@@ -30,6 +30,34 @@ CREATE TABLE IF NOT EXISTS answers (
     value TEXT NOT NULL,
     PRIMARY KEY (household_id, prefix, qid)
 );
+
+CREATE TABLE IF NOT EXISTS rent_config (
+    batch_id INTEGER PRIMARY KEY REFERENCES batches(id) ON DELETE CASCADE,
+    source_qid TEXT NOT NULL,
+    rental_option TEXT NOT NULL,
+    fee_qid TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS rent_files (
+    batch_id INTEGER PRIMARY KEY REFERENCES batches(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS rent_entries (
+    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    household_no TEXT NOT NULL,
+    rent TEXT NOT NULL,
+    PRIMARY KEY (batch_id, household_no)
+);
+
+CREATE TABLE IF NOT EXISTS rent_decisions (
+    household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+    prefix TEXT NOT NULL,
+    use_supplement INTEGER NOT NULL CHECK (use_supplement IN (0, 1)),
+    PRIMARY KEY (household_id, prefix)
+);
 """
 
 
@@ -149,20 +177,111 @@ def save_answers(connection, household_id, changes):
     fully intact.
     """
     with transaction(connection):
-        for (prefix, qid), value in changes.items():
+        _write_answers(connection, household_id, changes)
+
+
+def _write_answers(connection, household_id, changes):
+    for (prefix, qid), value in changes.items():
+        key = _prefix_key(prefix)
+        if value is None:
+            connection.execute(
+                "DELETE FROM answers WHERE household_id = ? "
+                "AND prefix = ? AND qid = ?",
+                (household_id, key, qid))
+        else:
+            connection.execute(
+                "INSERT INTO answers (household_id, prefix, qid, value) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (household_id, prefix, qid) "
+                "DO UPDATE SET value = excluded.value",
+                (household_id, key, qid, value))
+
+
+def save_rent_changes(connection, household_id, answer_changes,
+                      decision_changes):
+    """Persist answer edits and per-path supplement decisions together.
+
+    ``decision_changes`` maps ``prefix_tuple`` to ``True`` (use the
+    supplement), ``False`` (use the manual/blank value) or ``None`` (forget
+    the decision for that path).  One transaction covers both tables.
+    """
+    with transaction(connection):
+        _write_answers(connection, household_id, answer_changes)
+        for prefix, use_supplement in decision_changes.items():
             key = _prefix_key(prefix)
-            if value is None:
+            if use_supplement is None:
                 connection.execute(
-                    "DELETE FROM answers WHERE household_id = ? "
-                    "AND prefix = ? AND qid = ?",
-                    (household_id, key, qid))
+                    "DELETE FROM rent_decisions WHERE household_id = ? "
+                    "AND prefix = ?", (household_id, key))
             else:
                 connection.execute(
-                    "INSERT INTO answers (household_id, prefix, qid, value) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT (household_id, prefix, qid) "
-                    "DO UPDATE SET value = excluded.value",
-                    (household_id, key, qid, value))
+                    "INSERT INTO rent_decisions (household_id, prefix, "
+                    "use_supplement) VALUES (?, ?, ?) "
+                    "ON CONFLICT (household_id, prefix) "
+                    "DO UPDATE SET use_supplement = excluded.use_supplement",
+                    (household_id, key, 1 if use_supplement else 0))
+
+
+def load_rent_decisions(connection, household_id):
+    rows = connection.execute(
+        "SELECT prefix, use_supplement FROM rent_decisions "
+        "WHERE household_id = ?", (household_id,)).fetchall()
+    return {_prefix_tuple(row["prefix"]): bool(row["use_supplement"])
+            for row in rows}
+
+
+def get_rent_config(connection, batch_id):
+    row = connection.execute(
+        "SELECT source_qid, rental_option, fee_qid FROM rent_config "
+        "WHERE batch_id = ?", (batch_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_rent_config(connection, batch_id, source_qid, rental_option, fee_qid):
+    with transaction(connection):
+        connection.execute(
+            "INSERT INTO rent_config (batch_id, source_qid, rental_option, "
+            "fee_qid) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (batch_id) DO UPDATE SET source_qid = excluded.source_qid, "
+            "rental_option = excluded.rental_option, fee_qid = excluded.fee_qid, "
+            "updated_at = datetime('now', 'localtime')",
+            (batch_id, source_qid, rental_option, fee_qid))
+
+
+def get_rent_file(connection, batch_id):
+    row = connection.execute(
+        "SELECT filename, uploaded_at FROM rent_files WHERE batch_id = ?",
+        (batch_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def load_rent_entries(connection, batch_id):
+    rows = connection.execute(
+        "SELECT household_no, rent FROM rent_entries WHERE batch_id = ?",
+        (batch_id,)).fetchall()
+    return {row["household_no"]: row["rent"] for row in rows}
+
+
+def replace_rent_table(connection, batch_id, filename, entries):
+    """Replace the whole rent table in one transaction.
+
+    Households missing from ``entries`` lose their old supplement values
+    automatically; a failure rolls everything back and the previous table
+    stays in effect.
+    """
+    with transaction(connection):
+        connection.execute("DELETE FROM rent_entries WHERE batch_id = ?",
+                           (batch_id,))
+        connection.executemany(
+            "INSERT INTO rent_entries (batch_id, household_no, rent) "
+            "VALUES (?, ?, ?)",
+            [(batch_id, household_no, rent)
+             for household_no, rent in sorted(entries.items())])
+        connection.execute(
+            "INSERT INTO rent_files (batch_id, filename) VALUES (?, ?) "
+            "ON CONFLICT (batch_id) DO UPDATE SET filename = excluded.filename, "
+            "uploaded_at = datetime('now', 'localtime')",
+            (batch_id, filename))
 
 
 def db_path_from_env():

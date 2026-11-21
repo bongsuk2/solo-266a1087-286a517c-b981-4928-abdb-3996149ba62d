@@ -165,3 +165,51 @@ ol.questions { list-style: none; padding: 0; margin: 1rem 0; counter-reset: q; }
 }
 
 .warn { color: #8a4b0f; font-size: 0.85rem; margin-top: 0.4rem; }
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 1rem;
+}
+.form-row label { flex: 1 1 220px; min-width: 200px; }
+.form-row button { margin-bottom: 0.7rem; }
+.inline-form { margin-top: 0.6rem; }
+.inline-form summary { cursor: pointer; margin-bottom: 0.5rem; }
+.button.small { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+
+select {
+  display: block;
+  margin-top: 0.3rem;
+  width: 100%;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: inherit;
+  background: #fff;
+}
+
+.badge.supplement { background: #e3edfb; border: 1px solid #8db0e0; color: #274b7d; }
+.badge.ready { background: var(--ok-bg); border: 1px solid #a9c9a2; color: var(--accent-dark); }
+.badge.muted-badge { background: #eef0ec; border: 1px solid var(--line); color: var(--muted); }
+.badge.manual-badge { background: #f3ecfb; border: 1px solid #c3aee0; color: #5b3f7d; }
+
+.rent-box {
+  border: 1px dashed #8db0e0;
+  background: #f5f8fe;
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  margin-top: 0.3rem;
+}
+.rent-options { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; }
+.rent-ledger { margin: 0.35rem 0 0.45rem; }
+.rent-note {
+  font-size: 0.85rem;
+  color: #274b7d;
+  background: #e3edfb;
+  border-radius: 6px;
+  padding: 0.3rem 0.55rem;
+  margin-top: 0.45rem;
+}
+.rent-note.manual { color: #5b3f7d; background: #f3ecfb; }
+input[type="text"]:disabled { background: #eef0ec; color: var(--muted); cursor: not-allowed; }

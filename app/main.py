@@ -9,6 +9,8 @@ Key behaviours:
   earlier route's answers reappear when the walk returns to it.
 * Exports show each household's current path, its effective answers, and its
   first unanswered question.
+* A rent supplement ledger can fill the last numeric question for rental
+  paths; see ``rent.py`` for the eligibility and precedence rules.
 * Saves happen in one transaction; if anything fails, both the web page and
   the download keep showing the previously saved answers.
 """
@@ -26,11 +28,18 @@ from flask import (Flask, abort, flash, redirect, render_template, request,
 
 import engine
 import importer
+import rent
 import storage
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 app.secret_key = os.environ.get("SURVEY_SECRET", "orchard-survey-dev")
+
+
+@app.template_filter("path_key")
+def path_key_filter(prefix):
+    """Dot-joined path key for form field names (empty path -> ``root``)."""
+    return ".".join(prefix) if prefix else "root"
 
 DB_PATH = storage.db_path_from_env()
 
@@ -121,22 +130,115 @@ def batch(batch_id):
     info = load_batch_or_404(connection, batch_id)
     definition = info["definition"]
     households = storage.list_households(connection, batch_id)
+    rent_config = storage.get_rent_config(connection, batch_id)
+    rent_entries = storage.load_rent_entries(connection, batch_id) \
+        if rent_config else {}
+    rent_file = storage.get_rent_file(connection, batch_id) if rent_config \
+        else None
 
     summaries = []
     for household in households:
         stored = storage.load_answers(connection, household["id"])
         steps = engine.walk_stored(definition, stored)
         missing = engine.first_missing(steps)
-        summaries.append({
+        item = {
             "id": household["id"],
             "household_no": household["household_no"],
             "route": engine.route(steps),
             "missing": missing["qid"] if missing else None,
             "answered": sum(1 for step in steps if step["answered"]),
-        })
+            "rent_eligible": False,
+            "rent_listed": household["household_no"] in rent_entries,
+        }
+        if rent_config:
+            decisions = storage.load_rent_decisions(connection, household["id"])
+            annotated = rent.annotate_steps(
+                steps, rent_config, decisions,
+                rent_entries.get(household["household_no"], ""))
+            item["rent_eligible"] = rent.is_eligible(steps, rent_config)
+            item["rent_using"] = any(
+                step["fee_source"] == rent.SUPPLEMENT for step in annotated)
+            effective_missing = rent.first_effective_missing(annotated)
+            item["missing"] = effective_missing["qid"] \
+                if effective_missing else None
+        summaries.append(item)
     connection.close()
-    return render_template("batch.html", batch=info, households=summaries,
-                           question_count=len(definition))
+
+    single_questions = [question for question in definition
+                        if question["type"] == engine.SINGLE]
+    fee_qid = rent.last_number_question(definition)
+    return render_template(
+        "batch.html", batch=info, households=summaries,
+        question_count=len(definition), rent_config=rent_config,
+        rent_file=rent_file, rent_count=len(rent_entries),
+        single_questions=single_questions, fee_qid=fee_qid)
+
+
+@app.post("/batch/<int:batch_id>/rent/config")
+def rent_config(batch_id):
+    connection = get_db()
+    info = load_batch_or_404(connection, batch_id)
+    try:
+        config = rent.validate_config(
+            info["definition"],
+            request.form.get("source_qid", ""),
+            request.form.get("rental_option", ""),
+            request.form.get("fee_qid", ""))
+        storage.save_rent_config(
+            connection, batch_id, config["source_qid"],
+            config["rental_option"], config["fee_qid"])
+    except rent.RentError as error:
+        connection.close()
+        flash("补表设置未保存：%s（仍使用上次的设置）" % error, "error")
+    except Exception as error:  # transaction rolled back; nothing changed
+        connection.close()
+        app.logger.exception("rent config failed")
+        flash("补表设置未保存：%s（仍使用上次的设置）" % error, "error")
+    else:
+        connection.close()
+        flash("补表已设置：%s 选「%s」时，可用末题 %s 的租金补值"
+              % (config["source_qid"], config["rental_option"],
+                 config["fee_qid"]), "success")
+    return redirect(url_for("batch", batch_id=batch_id))
+
+
+@app.post("/batch/<int:batch_id>/rent/upload")
+def rent_upload(batch_id):
+    connection = get_db()
+    info = load_batch_or_404(connection, batch_id)
+    config = storage.get_rent_config(connection, batch_id)
+    if config is None:
+        connection.close()
+        flash("请先在批次页选择设备来源单选题和租赁选项，再上传租金补表",
+              "error")
+        return redirect(url_for("batch", batch_id=batch_id))
+
+    rent_file = request.files.get("rent_file")
+    if rent_file is None or not rent_file.filename:
+        connection.close()
+        flash("请选择租金 CSV 文件", "error")
+        return redirect(url_for("batch", batch_id=batch_id))
+
+    known = [household["household_no"]
+             for household in storage.list_households(connection, batch_id)]
+    try:
+        entries = rent.parse_rent_csv(rent_file.read(), known)
+        # The whole replacement is one transaction: any failure here keeps
+        # the previously accepted table in use.
+        storage.replace_rent_table(
+            connection, batch_id,
+            os.path.basename(rent_file.filename), entries)
+    except (rent.RentError, importer.ImportError_) as error:
+        connection.close()
+        flash("租金补表未生效：%s（继续使用上次的表）" % error, "error")
+    except Exception as error:
+        connection.close()
+        app.logger.exception("rent upload failed")
+        flash("租金补表未生效：%s（继续使用上次的表）" % error, "error")
+    else:
+        connection.close()
+        flash("租金补表已更新：%d 户" % len(entries), "success")
+    return redirect(url_for("batch", batch_id=batch_id))
 
 
 @app.get("/batch/<int:batch_id>/household/<int:household_id>")
@@ -148,8 +250,9 @@ def household(batch_id, household_id):
         connection.close()
         abort(404)
     stored = storage.load_answers(connection, household_id)
+    rent_context = _load_rent_context(connection, batch_id, record, stored)
     connection.close()
-    return _render_household(info, record, stored)
+    return _render_household(info, record, stored, rent_context)
 
 
 @app.post("/batch/<int:batch_id>/household/<int:household_id>")
@@ -162,11 +265,23 @@ def save_household(batch_id, household_id):
         abort(404)
 
     submitted = collect_submitted(request.form)
+    fee_modes = collect_fee_modes(request.form)
     stored = storage.load_answers(connection, household_id)
+    rent_config = storage.get_rent_config(connection, batch_id)
     try:
-        changes, ignored = engine.plan_changes(
-            info["definition"], stored, submitted)
-        storage.save_answers(connection, household_id, changes)
+        if rent_config:
+            answer_changes, decision_changes, ignored, rent_warnings = \
+                rent.plan_household(info["definition"], stored, submitted,
+                                    fee_modes, rent_config)
+        else:
+            answer_changes, ignored = engine.plan_changes(
+                info["definition"], stored, submitted)
+            decision_changes, rent_warnings = {}, []
+        if decision_changes:
+            storage.save_rent_changes(
+                connection, household_id, answer_changes, decision_changes)
+        else:
+            storage.save_answers(connection, household_id, answer_changes)
     except engine.DefinitionError as error:
         connection.close()
         flash("保存失败：%s（网页和下载仍显示上次保存的答卷）" % error, "error")
@@ -180,13 +295,16 @@ def save_household(batch_id, household_id):
                                 household_id=household_id))
 
     current = storage.load_answers(connection, household_id)
+    rent_context = _load_rent_context(connection, batch_id, record, current)
     connection.close()
     if ignored:
         flash("题 %s 不在当前路径上，未保存" % "、".join(dict.fromkeys(ignored)),
               "warning")
-    saved = sum(1 for value in changes.values() if value is not None)
+    for warning in rent_warnings:
+        flash(warning, "warning")
+    saved = sum(1 for value in answer_changes.values() if value is not None)
     flash("已保存 %d 处修改" % saved, "success")
-    return _render_household(info, record, current)
+    return _render_household(info, record, current, rent_context)
 
 
 def collect_submitted(form):
@@ -206,16 +324,57 @@ def collect_submitted(form):
     return entries
 
 
-def _render_household(info, record, stored):
+def collect_fee_modes(form):
+    """Per-path fee choice (``supplement`` / ``manual`` / ``blank``).
+
+    Field names carry the path as a dot-joined key
+    (``fee_mode_Q1.Q5``; the empty path is ``fee_mode_root``).
+    """
+    modes = {}
+    for key in form:
+        if not key.startswith("fee_mode_"):
+            continue
+        raw_prefix = key[len("fee_mode_"):]
+        prefix = () if raw_prefix == "root" else tuple(raw_prefix.split("."))
+        mode = form.get(key, "").strip()
+        if mode in (rent.SUPPLEMENT, rent.MANUAL, rent.BLANK):
+            modes[prefix] = mode
+    return modes
+
+
+def _load_rent_context(connection, batch_id, record, stored):
+    """Everything the edit page/export need to resolve the fee question."""
+    config = storage.get_rent_config(connection, batch_id)
+    if config is None:
+        return None
+    entries = storage.load_rent_entries(connection, batch_id)
+    decisions = storage.load_rent_decisions(connection, record["id"])
+    rent_value = entries.get(record["household_no"], "")
+    return {"config": config, "rent_value": rent_value,
+            "listed": record["household_no"] in entries,
+            "decisions": decisions}
+
+
+def _render_household(info, record, stored, rent_context=None):
     definition = info["definition"]
     steps = engine.walk_stored(definition, stored)
+    if rent_context is not None:
+        annotated = rent.annotate_steps(
+            steps, rent_context["config"], rent_context["decisions"],
+            rent_context["rent_value"])
+        missing = rent.first_effective_missing(annotated)
+    else:
+        annotated = [{**step, "effective_value": step["value"]}
+                     for step in steps]
+        missing = engine.first_missing(steps)
     return render_template(
         "household.html",
         batch=info,
         household=record,
-        steps=steps,
-        missing=engine.first_missing(steps),
+        steps=annotated,
+        missing=missing,
         others=engine.other_path_answers(definition, stored, steps),
+        rent_context=rent_context,
     )
 
 
@@ -225,6 +384,9 @@ def export_csv(batch_id):
     info = load_batch_or_404(connection, batch_id)
     definition = info["definition"]
     households = storage.list_households(connection, batch_id)
+    rent_config = storage.get_rent_config(connection, batch_id)
+    rent_entries = storage.load_rent_entries(connection, batch_id) \
+        if rent_config else {}
 
     qids = [question["id"] for question in definition]
     titles = {question["id"]: question["title"] for question in definition}
@@ -239,9 +401,18 @@ def export_csv(batch_id):
     for household in households:
         stored = storage.load_answers(connection, household["id"])
         steps = engine.walk_stored(definition, stored)
-        values = {step["qid"]: step["value"] for step in steps
-                  if step["answered"]}
-        missing = engine.first_missing(steps)
+        if rent_config:
+            decisions = storage.load_rent_decisions(connection, household["id"])
+            annotated = rent.annotate_steps(
+                steps, rent_config, decisions,
+                rent_entries.get(household["household_no"], ""))
+            values = {step["qid"]: step["effective_value"] for step in annotated
+                      if step["effective_value"] != ""}
+            missing = rent.first_effective_missing(annotated)
+        else:
+            values = {step["qid"]: step["value"] for step in steps
+                      if step["answered"]}
+            missing = engine.first_missing(steps)
         row = [household["household_no"], " → ".join(engine.route(steps)),
                len(values)]
         row += [values.get(qid, "") for qid in qids]

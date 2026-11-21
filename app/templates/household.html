@@ -24,11 +24,16 @@
     <ol class="questions">
       {% for step in steps %}
         {% set index = loop.index %}
-        <li class="question {{ 'unanswered' if not step.answered else '' }}
+        <li class="question {{ 'unanswered' if not step.effective_value else '' }}
                               {{ 'jump' if step.jump_origin else '' }}">
           <div class="qhead">
             <span class="qid">{{ step.qid }}</span>
             <span class="qtitle">{{ step.title }}</span>
+            {% if step.fee_source == "supplement" %}
+              <span class="badge supplement">费用来自补表</span>
+            {% elif step.fee_source == "manual" %}
+              <span class="badge manual-badge">手填费用</span>
+            {% endif %}
             {% if step.jump_origin %}
               <span class="jumpnote">跳至 {{ step.jump_target }}</span>
             {% endif %}
@@ -62,6 +67,48 @@
                        {% if not step.value %}checked{% endif %}>
                 未答
               </label>
+            </div>
+          {% elif rent_context and step.can_supplement and step.eligible %}
+            {% set prefix_key = step.prefix|path_key %}
+            <div class="rent-box">
+              {% if step.supplement_value %}
+                <div class="rent-options">
+                  <label class="option">
+                    <input type="radio" name="fee_mode_{{ prefix_key }}"
+                           value="supplement"
+                           {% if step.use_supplement %}checked{% endif %}>
+                    使用租金补表
+                  </label>
+                  <label class="option">
+                    <input type="radio" name="fee_mode_{{ prefix_key }}"
+                           value="manual"
+                           {% if not step.use_supplement and step.value %}checked{% endif %}>
+                    手填
+                  </label>
+                  <label class="option clear">
+                    <input type="radio" name="fee_mode_{{ prefix_key }}"
+                           value="blank"
+                           {% if not step.use_supplement and not step.value %}checked{% endif %}>
+                    留空
+                  </label>
+                </div>
+                <p class="muted rent-ledger">补表金额：<strong>{{ step.supplement_value }}</strong> 元
+                  （户号 {{ household.household_no }} 在当前租金表中的租金）</p>
+              {% else %}
+                <p class="muted">本户未列在当前租金表中，暂时无补值可用；可手填或留空，
+                  换交包含本户的新表后再选「使用租金补表」。</p>
+                <input type="hidden" name="fee_mode_{{ prefix_key }}" value="manual">
+              {% endif %}
+              <input type="text" name="v_{{ index }}" value="{{ step.value }}"
+                     data-value="{{ step.value }}" class="text-answer"
+                     placeholder="未答"
+                     {% if step.use_supplement %}disabled{% endif %}>
+              {% if step.fee_source == "supplement" %}
+                <div class="rent-note">当前取值来自租金补表：<strong>{{ step.effective_value }}</strong>
+                  （手填格保持留空，不会把补表金额存成手填值）</div>
+              {% elif step.fee_source == "manual" %}
+                <div class="rent-note manual">当前取值为手填答案；手填答案优先于补表。</div>
+              {% endif %}
             </div>
           {% else %}
             <input type="text" name="v_{{ index }}" value="{{ step.value }}"
@@ -105,4 +152,20 @@
   </table>
 </section>
 {% endif %}
+
+<script>
+document.querySelectorAll(".rent-box").forEach(function (box) {
+  var radios = box.querySelectorAll('input[type="radio"][name^="fee_mode_"]');
+  var text = box.querySelector('input[type="text"]');
+  if (!radios.length || !text) return;
+  function sync() {
+    var checked = Array.prototype.find.call(radios, function (radio) {
+      return radio.checked;
+    });
+    text.disabled = Boolean(checked && checked.value === "supplement");
+  }
+  radios.forEach(function (radio) { radio.addEventListener("change", sync); });
+  sync();
+});
+</script>
 {% endblock %}

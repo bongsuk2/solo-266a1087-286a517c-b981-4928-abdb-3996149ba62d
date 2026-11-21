@@ -15,10 +15,101 @@
 </section>
 
 <section class="card">
+  <h2>租金补表</h2>
+  {% if not fee_qid %}
+    <p class="muted">问卷末题不是数值题，无法配置租金补表；补表只能补末题费用。</p>
+  {% elif not rent_config %}
+    <p class="muted">先选择设备来源单选题和其中的租赁选项；费用题取问卷末题
+      （<strong>{{ fee_qid }}</strong>，须为数值题）。设置后即可上传含户号、非负租金的 CSV。</p>
+    <form method="post" action="{{ url_for('rent_config', batch_id=batch.id) }}">
+      <div class="form-row">
+        <label>设备来源单选题
+          <select name="source_qid" required>
+            <option value="">请选择…</option>
+            {% for question in single_questions %}
+              <option value="{{ question.id }}">{{ question.id }} {{ question.title }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>租赁选项
+          <select name="rental_option" required>
+            <option value="">请先在左侧选择题号…</option>
+            {% for question in single_questions %}
+              {% for option in question.options %}
+                <option data-source="{{ question.id }}" value="{{ option }}" hidden>
+                  {{ question.id }} · {{ option }}
+                </option>
+              {% endfor %}
+            {% endfor %}
+          </select>
+        </label>
+        <input type="hidden" name="fee_qid" value="{{ fee_qid }}">
+        <button type="submit">保存补表设置</button>
+      </div>
+    </form>
+  {% else %}
+    <p class="muted">补表规则：题 <strong>{{ rent_config.source_qid }}</strong> 选择
+      「<strong>{{ rent_config.rental_option }}</strong>」并走到费用题
+      <strong>{{ rent_config.fee_qid }}</strong> 的户，才能使用补表；已有手填答案优先，
+      明确留空的格继续留空。</p>
+    <form method="post" action="{{ url_for('rent_upload', batch_id=batch.id) }}"
+          enctype="multipart/form-data">
+      <div class="form-row">
+        <label>租金 CSV（户号列 + 租金列，租金须为非负数值）
+          <input type="file" name="rent_file" accept=".csv,text/csv" required>
+        </label>
+        <button type="submit">上传 / 整份换交</button>
+      </div>
+    </form>
+    {% if rent_file %}
+      <p class="muted">当前补表：<strong>{{ rent_file.filename }}</strong>
+        （{{ rent_file.uploaded_at }} 上传，{{ rent_count }} 户）。
+        换交新表后，未列在新表中的户会撤掉旧补值；校验或保存失败时继续使用此表。</p>
+    {% else %}
+      <p class="muted">尚未上传租金 CSV。</p>
+    {% endif %}
+    <details class="inline-form">
+      <summary class="muted">修改补表设置（不影响已上传的租金表）</summary>
+      <form method="post" action="{{ url_for('rent_config', batch_id=batch.id) }}">
+        <div class="form-row">
+          <label>设备来源单选题
+            <select name="source_qid" required>
+              {% for question in single_questions %}
+                <option value="{{ question.id }}"
+                        {% if question.id == rent_config.source_qid %}selected{% endif %}>
+                  {{ question.id }} {{ question.title }}
+                </option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>租赁选项
+            <select name="rental_option" required>
+              {% for question in single_questions %}
+                {% for option in question.options %}
+                  <option data-source="{{ question.id }}"
+                          {% if question.id == rent_config.source_qid
+                             and option == rent_config.rental_option %}selected{% endif %}
+                          {% if question.id != rent_config.source_qid %}hidden{% endif %}
+                          value="{{ option }}">{{ question.id }} · {{ option }}</option>
+                {% endfor %}
+              {% endfor %}
+            </select>
+          </label>
+          <input type="hidden" name="fee_qid" value="{{ rent_config.fee_qid }}">
+          <button class="button secondary small" type="submit">保存修改</button>
+        </div>
+      </form>
+    </details>
+  {% endif %}
+</section>
+
+<section class="card">
   <table>
     <thead>
       <tr>
-        <th>户号</th><th>当前路径</th><th>已答</th><th>首个漏答题</th><th></th>
+        <th>户号</th><th>当前路径</th><th>已答</th><th>首个漏答题</th>
+        {% if rent_config %}<th>补表</th>{% endif %}
+        <th></th>
       </tr>
     </thead>
     <tbody>
@@ -34,6 +125,19 @@
               <span class="badge ok">无</span>
             {% endif %}
           </td>
+          {% if rent_config %}
+            <td>
+              {% if item.rent_using %}
+                <span class="badge supplement">使用补值</span>
+              {% elif item.rent_eligible and item.rent_listed %}
+                <span class="badge ready">可补</span>
+              {% elif item.rent_listed %}
+                <span class="badge muted-badge">已列补表</span>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+          {% endif %}
           <td>
             <a href="{{ url_for('household', batch_id=batch.id, household_id=item.id) }}">改答</a>
           </td>
@@ -42,4 +146,32 @@
     </tbody>
   </table>
 </section>
+
+<script>
+document.querySelectorAll('select[name="source_qid"]').forEach(function (source) {
+  var form = source.closest("form");
+  if (!form) return;
+  var optionSelect = form.querySelector('select[name="rental_option"]');
+  if (!optionSelect) return;
+  var options = Array.prototype.slice.call(optionSelect.options);
+  function refresh() {
+    var chosen = source.value;
+    var previous = optionSelect.value;
+    optionSelect.innerHTML = "";
+    var placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = chosen ? "请选择租赁选项…" : "请先在左侧选择题号…";
+    optionSelect.appendChild(placeholder);
+    options.forEach(function (option) {
+      if (!option.dataset.source || option.dataset.source === chosen) {
+        option.hidden = false;
+        optionSelect.appendChild(option);
+      }
+    });
+    if (previous) optionSelect.value = previous;
+  }
+  source.addEventListener("change", refresh);
+  refresh();
+});
+</script>
 {% endblock %}
